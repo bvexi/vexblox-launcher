@@ -171,6 +171,7 @@ namespace VexBloxLauncher
             if (!File.Exists(keyFile))
             {
                 (await StartClient(year, query, form)).Dispose();
+                await KeepPresence(year, query, form);
                 return;
             }
 
@@ -184,7 +185,131 @@ namespace VexBloxLauncher
                     throw new Exception($"The domain {domain} must be 10 characters long to patch the {year} client.");
                 var key = File.ReadAllText(keyFile);
                 await Task.Run(() => MemoryPatcher.Run(client, domain, key, TimeSpan.FromSeconds(45)));
+                await KeepPresence(year, query, form);
             }
+        }
+
+        private static async Task KeepPresence(string year, Dictionary<string, string> query, ProgressForm form)
+        {
+            form.Hide();
+            var info = await LoadPresenceInfo(year, query);
+            var exeName = Path.GetFileNameWithoutExtension(Clients[year]);
+            var dir = ClientDirectory(year);
+            var deadline = DateTime.UtcNow.AddSeconds(45);
+            var lastTry = DateTime.MinValue;
+            var sent = false;
+
+            using (var presence = new DiscordPresence())
+            {
+                while (true)
+                {
+                    var running = IsClientRunning(exeName, dir);
+                    if (!running && DateTime.UtcNow > deadline)
+                        break;
+                    if (running)
+                        deadline = DateTime.UtcNow.AddSeconds(8);
+
+                    if (running && !presence.Connected && DateTime.UtcNow - lastTry > TimeSpan.FromSeconds(15))
+                    {
+                        lastTry = DateTime.UtcNow;
+                        sent = false;
+                        await Task.Run(() => presence.TryConnect());
+                    }
+                    if (running && presence.Connected && !sent)
+                        sent = presence.Update(info);
+
+                    await Task.Delay(2000);
+                }
+            }
+        }
+
+        private static bool IsClientRunning(string exeName, string dir)
+        {
+            foreach (var process in Process.GetProcessesByName(exeName))
+            {
+                try
+                {
+                    if (process.MainModule.FileName.StartsWith(dir, StringComparison.OrdinalIgnoreCase))
+                        return true;
+                }
+                catch (Exception)
+                {
+                }
+                finally
+                {
+                    process.Dispose();
+                }
+            }
+            return false;
+        }
+
+        private static async Task<PresenceInfo> LoadPresenceInfo(string year, Dictionary<string, string> query)
+        {
+            var place = query["place"];
+            var info = new PresenceInfo
+            {
+                Year = year,
+                PlaceId = place,
+                UserName = Get(query, "user"),
+                UserId = Get(query, "userid"),
+                GameName = Get(query, "name"),
+                JoinUrl = BaseUrl.StartsWith("http", StringComparison.OrdinalIgnoreCase)
+                    ? BaseUrl + "/games/" + place
+                    : DiscordPresence.SiteUrl,
+            };
+
+            if (string.IsNullOrEmpty(info.UserName) || string.IsNullOrEmpty(info.UserId))
+            {
+                var json = await Fetch($"{BaseUrl}/apisite/users/v1/users/authenticated", query["ticket"]);
+                info.UserId = string.IsNullOrEmpty(info.UserId) ? JsonValue(json, "id") : info.UserId;
+                info.UserName = string.IsNullOrEmpty(info.UserName) ? JsonValue(json, "name") : info.UserName;
+            }
+            if (string.IsNullOrEmpty(info.GameName))
+            {
+                var json = await Fetch($"{BaseUrl}/apisite/games/v1/games/multiget-place-details?placeIds={place}", null);
+                info.GameName = JsonValue(json, "name");
+            }
+
+            if (string.IsNullOrEmpty(info.UserId))
+                info.UserId = "?";
+            if (string.IsNullOrEmpty(info.GameName))
+                info.GameName = "Place " + place;
+            return info;
+        }
+
+        private static string Get(Dictionary<string, string> query, string key)
+        {
+            return query.TryGetValue(key, out var value) ? value : null;
+        }
+
+        private static async Task<string> Fetch(string url, string ticket)
+        {
+            try
+            {
+                using (var request = new HttpRequestMessage(HttpMethod.Get, url))
+                using (var cts = new System.Threading.CancellationTokenSource(TimeSpan.FromSeconds(8)))
+                {
+                    if (!string.IsNullOrEmpty(ticket))
+                        request.Headers.TryAddWithoutValidation("Cookie", ".ROBLOSECURITY=" + ticket);
+                    using (var response = await Http.SendAsync(request, cts.Token))
+                        return response.IsSuccessStatusCode ? await response.Content.ReadAsStringAsync() : null;
+                }
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string JsonValue(string json, string key)
+        {
+            if (string.IsNullOrEmpty(json))
+                return null;
+            var pattern = "\"" + key + @"""\s*:\s*(?:""((?:[^""\\]|\\.)*)""|(-?\d+))";
+            var match = System.Text.RegularExpressions.Regex.Match(json, pattern);
+            if (!match.Success)
+                return null;
+            return match.Groups[1].Success ? System.Text.RegularExpressions.Regex.Unescape(match.Groups[1].Value) : match.Groups[2].Value;
         }
 
         private static async Task<Process> StartClient(string year, Dictionary<string, string> query, ProgressForm form)
